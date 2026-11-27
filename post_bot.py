@@ -11,18 +11,18 @@ from beem.discussions import Discussions_by_created
 # =========================================================================
 MY_ACCOUNT = "blog.god"
 VOTE_WEIGHT = 100.0               # Full 100% weight to clear dust thresholds (~10 votes/day)
-MIN_VP_THRESHOLD = 85.0           # Keeps VP regenerating near peak efficiency
-MIN_RC_THRESHOLD = 70.3
+MIN_VP_THRESHOLD = 90.0           # Keeps VP regenerating near peak efficiency
+MIN_RC_THRESHOLD = 87.0
 
-# Wider post age window (in minutes)
+# Post age window (in minutes)
 MIN_POST_AGE_MINS = 5.0
-MAX_POST_AGE_MINS = 10.0
+MAX_POST_AGE_MINS = 6.0
 
 # Skip posts that ALREADY received a big whale vote (you want to be BEFORE them)
 MAX_EXISTING_PAYOUT_SBD = 0.30
 
 # Minimum word count floor
-MIN_WORD_COUNT = 15
+MIN_WORD_COUNT = 10
 
 # How many recent posts to scan
 FETCH_LIMIT = 400
