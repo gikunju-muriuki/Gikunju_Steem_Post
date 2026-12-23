@@ -1,10 +1,13 @@
-name: Blockchain Upvote Bot
+name: Steem Claim Rewards & Powerdown Bot
 
 on:
-  workflow_dispatch: # Allows manual trigger execution button in GitHub
+  schedule:
+    # Runs everyday at 17:10 EAT (14:10 UTC)
+    - cron: '10 14 * * *'
+  workflow_dispatch:
 
 jobs:
-  publish-post:
+  claim-and-powerdown:
     runs-on: ubuntu-latest
 
     steps:
@@ -16,12 +19,34 @@ jobs:
         with:
           python-version: '3.10'
 
+      - name: Cache pip Dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-3.10-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-3.10-
+
       - name: Install Project Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install beem requests
+          pip install -r requirements.txt
 
-      - name: Find a valid post and upvote it
+      - name: Run Steem Bot Script
         env:
-          STEEM_POSTING_KEY: ${{ secrets.STEEM_POSTING_KEY }}
+          # Account Keys (GitHub Secrets)
+          THESTORYBOOK_ACTIVE_KEY: ${{ secrets.THESTORYBOOK_ACTIVE_KEY }}
+          COOKFOOD_ACTIVE_KEY: ${{ secrets.COOKFOOD_ACTIVE_KEY }}
+          THESTORYBOOK_POSTING_KEY: ${{ secrets.THESTORYBOOK_POSTING_KEY }}
+          COOKFOOD_POSTING_KEY: ${{ secrets.COOKFOOD_POSTING_KEY }}
+
+          # Feature Switches (true / false)
+          ENABLE_CLAIM_REWARDS: "true"
+          ENABLE_POWERDOWN: "false"
+          ENABLE_POWERUP: "false"
+          ENABLE_SEND_TOKENS: "false"
+
+          # Send Tokens Settings (leave SEND_TO_ACCOUNT empty to skip cleanly)
+          SEND_TO_ACCOUNT: ""
+          SEND_MEMO: ""
         run: python post_bot.py
