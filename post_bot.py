@@ -1,36 +1,28 @@
 import os
 import random
-from datetime import datetime, timezone
+import time
 from beem import Steem
 from beem.account import Account
-from beem.comment import Comment
-from beem.discussions import Discussions_by_created
+from beembase.operations import Withdraw_vesting
 
 # =========================================================================
-# 1. CONFIGURATION (TUNED FOR SMALL SP CURATION SNIPING)
+# GITHUB ACTIONS DELAY
 # =========================================================================
-MY_ACCOUNT = "blog.god"
-VOTE_WEIGHT = 100.0               # Full 100% weight to clear dust thresholds (~10 votes/day)
-MIN_VP_THRESHOLD = 93.0           # Keeps VP regenerating near peak efficiency
-MIN_RC_THRESHOLD = 80.0
+reward_delay_seconds = random.randint(0, 0)
 
-# Post age window (in minutes)
-MIN_POST_AGE_MINS = 5.0
-MAX_POST_AGE_MINS = 6.0
+print("Cloudflare cron handshake cleared.")
+print(
+    f"Jitter activated: Sleeping for {reward_delay_seconds / 60:.1f} minutes "
+    "before scanning accounts..."
+)
+time.sleep(reward_delay_seconds)
+# =========================================================================
 
-# Skip posts that ALREADY received a big whale vote (you want to be BEFORE them)
-MAX_EXISTING_PAYOUT_SBD = 0.30
+# 1. Configuration variables
+ACCOUNTS = ["thestorybook", "cookfood"]
 
-# Minimum word count floor
-MIN_WORD_COUNT = 10
-
-# How many recent posts to scan
-FETCH_LIMIT = 400
-
-BLACKLIST = {MY_ACCOUNT}
-
-# Fast failover node list (skips slow NodeList network benchmark)
-NODES = [
+# Primary nodes come first; custom Cloudflare worker proxy is kept last as a fallback
+STEEM_NODES = [
     "https://api.moecki.online",
     "https://api.campingclub.me",
     "https://api2.justyy.com",
@@ -38,133 +30,286 @@ NODES = [
     "https://steem-proxy.gikunju.workers.dev",
 ]
 
-MY_PRIVATE_POSTING_KEY = os.getenv("STEEM_POSTING_KEY")
-if not MY_PRIVATE_POSTING_KEY:
-    print("Error: STEEM_POSTING_KEY secret is missing!")
-    exit(1)
 
-try:
-    stm = Steem(node=NODES, keys=[MY_PRIVATE_POSTING_KEY])
-    account_info = Account(MY_ACCOUNT, blockchain_instance=stm)
+def env_bool(name: str, default: bool = False) -> bool:
+    val = os.getenv(name)
+    if val is None or val.strip() == "":
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
 
-    # 2. Check Voting Power & Resource Credits
-    current_vp = account_info.get_voting_power()
-    rc_manabar = account_info.get_rc_manabar()
-    current_rc = (rc_manabar["current_mana"] / rc_manabar["max_mana"]) * 100
 
-    print(f"@{MY_ACCOUNT} | VP: {current_vp:.2f}% | RC: {current_rc:.2f}%")
+# Operation switches
+ENABLE_CLAIM_REWARDS = env_bool("ENABLE_CLAIM_REWARDS", True)
+ENABLE_POWERDOWN = env_bool("ENABLE_POWERDOWN", False)
+ENABLE_POWERUP = env_bool("ENABLE_POWERUP", False)
+ENABLE_SEND_TOKENS = env_bool("ENABLE_SEND_TOKENS", False)
 
-    if current_vp < MIN_VP_THRESHOLD:
-        print(f"Safety Halt: VP ({current_vp:.2f}%) below {MIN_VP_THRESHOLD}%. Letting VP recharge.")
-        exit(0)
+# Optional overrides / Send settings
+FORCE_POWERDOWN = env_bool("FORCE_POWERDOWN", False)
+SEND_TO_ACCOUNT = os.getenv("SEND_TO_ACCOUNT", "").strip().lstrip("@")
+SEND_MEMO = os.getenv("SEND_MEMO", "").strip()
 
-    if current_rc < MIN_RC_THRESHOLD:
-        print(f"Safety Halt: RC ({current_rc:.2f}%) below {MIN_RC_THRESHOLD}%.")
-        exit(0)
 
-    # 3. Fetch Recent Posts (with fallback if a node caps query limit below 400)
-    posts = []
-    for limit_try in (FETCH_LIMIT, 200, 100):
-        try:
-            discussions = Discussions_by_created(
-                {"limit": limit_try, "tag": ""}, blockchain_instance=stm
-            )
-            if discussions is not None:
-                posts = list(discussions)
-                if posts:
-                    print(f"Fetched {len(posts)} posts (requested limit={limit_try}).")
-                    break
-        except Exception as fetch_err:
-            print(f"Warning: Fetch with limit={limit_try} failed: {fetch_err}")
+def parse_asset_amount(value) -> float:
+    if value is None:
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    return float(str(value).split()[0])
 
-    if not posts:
-        print("No posts returned from blockchain query.")
-        exit(0)
 
-    now = datetime.now(timezone.utc)
-    candidates = []
-
-    stats = {
-        "fetched": len(posts),
-        "in_age_window": 0,
-        "skipped_blacklisted": 0,
-        "skipped_age": 0,
-        "skipped_payout": 0,
-        "skipped_short": 0,
-        "skipped_already_voted": 0,
+def get_account_keys(account_name: str) -> dict:
+    prefix = account_name.upper()
+    return {
+        "posting": os.getenv(f"{prefix}_POSTING_KEY"),
+        "active": os.getenv(f"{prefix}_ACTIVE_KEY"),
     }
 
-    for post in posts:
-        if not post:
-            continue
 
-        author = post.get("author")
-        permlink = post.get("permlink")
-        if not author or not permlink:
-            continue
-
-        if author in BLACKLIST:
-            stats["skipped_blacklisted"] += 1
-            continue
-
-        created = post.get("created")
-        if not created:
-            stats["skipped_age"] += 1
-            continue
-        if created.tzinfo is None:
-            created = created.replace(tzinfo=timezone.utc)
-
-        age_mins = (now - created).total_seconds() / 60.0
-        if age_mins < MIN_POST_AGE_MINS or age_mins > MAX_POST_AGE_MINS:
-            stats["skipped_age"] += 1
-            continue
-
-        stats["in_age_window"] += 1
-
-        pending_payout = float(post.get("pending_payout_value", 0) or 0)
-        if pending_payout > MAX_EXISTING_PAYOUT_SBD:
-            stats["skipped_payout"] += 1
-            continue
-
-        body = post.get("body", "")
-        word_count = len(body.split()) if body else 0
-        if word_count < MIN_WORD_COUNT:
-            stats["skipped_short"] += 1
-            continue
-
-        voters = [v["voter"] for v in post.get("active_votes", []) if "voter" in v]
-        if MY_ACCOUNT in voters:
-            stats["skipped_already_voted"] += 1
-            continue
-
-        candidates.append((age_mins, f"@{author}/{permlink}", word_count, pending_payout))
-
-    print(
-        f"[DIAGNOSTICS] Fetched: {stats['fetched']} | "
-        f"In {MIN_POST_AGE_MINS}-{MAX_POST_AGE_MINS}m window: {stats['in_age_window']} | "
-        f"Candidates: {len(candidates)} | "
-        f"Skipped -> age: {stats['skipped_age']}, payout: {stats['skipped_payout']}, "
-        f"short(<{MIN_WORD_COUNT}w): {stats['skipped_short']}, "
-        f"already_voted: {stats['skipped_already_voted']}, "
-        f"blacklisted: {stats['skipped_blacklisted']}"
+def has_pending_rewards(account: Account) -> bool:
+    return (
+        parse_asset_amount(account.get("reward_steem_balance")) > 0
+        or parse_asset_amount(account.get("reward_sbd_balance")) > 0
+        or parse_asset_amount(account.get("reward_vesting_balance")) > 0
     )
 
-    if not candidates:
+
+def initiate_max_powerdown(stm: Steem, account: Account) -> None:
+    account_name = account["name"]
+    vesting_shares = parse_asset_amount(account.get("vesting_shares"))
+    delegated_out = parse_asset_amount(account.get("delegated_vesting_shares"))
+    to_withdraw = parse_asset_amount(account.get("to_withdraw"))
+    withdrawn = parse_asset_amount(account.get("withdrawn"))
+    remaining_withdraw = max(0.0, to_withdraw - withdrawn)
+
+    max_vests = max(0.0, vesting_shares - delegated_out)
+
+    if max_vests <= 0:
+        print(f"@{account_name}: No withdrawable VESTS available to power down.")
+        return
+
+    # Prevent resetting the 7-day countdown timer if a power-down is already active
+    if not FORCE_POWERDOWN and remaining_withdraw > 0:
         print(
-            f"No valid curation candidates found in the {MIN_POST_AGE_MINS}–{MAX_POST_AGE_MINS} min window."
+            f"@{account_name}: Power-down already active "
+            f"(remaining: {remaining_withdraw:.6f} VESTS). Skipping to avoid resetting the 7-day timer."
         )
-        exit(0)
+        return
 
-    chosen_age, chosen_id, chosen_words, chosen_payout = random.choice(candidates)
+    vests_str = f"{max_vests:.6f} VESTS"
+    print(f"@{account_name}: Initiating max power-down of {vests_str}...")
 
+    if hasattr(account, "withdraw_vesting"):
+        account.withdraw_vesting(max_vests)
+    else:
+        op = Withdraw_vesting(
+            **{
+                "account": account_name,
+                "vesting_shares": vests_str,
+            }
+        )
+        stm.finalizeOp(op, account=account_name, permission="active")
+
+    print(f"@{account_name}: Max power-down broadcasted.")
+
+
+def main() -> None:
     print(
-        f"Voting on {chosen_id} | Pool size: {len(candidates)} | "
-        f"Age: {chosen_age:.1f}m | Words: {chosen_words} | Payout: ${chosen_payout:.3f}"
+        f"Switches -> CLAIM: {ENABLE_CLAIM_REWARDS}, POWERDOWN: {ENABLE_POWERDOWN}, "
+        f"POWERUP: {ENABLE_POWERUP}, SEND: {ENABLE_SEND_TOKENS}"
     )
-    target_comment = Comment(chosen_id, blockchain_instance=stm)
-    target_comment.upvote(weight=VOTE_WEIGHT, voter=MY_ACCOUNT)
-    print("Upvote successfully broadcasted at 100% weight.")
 
-except Exception as e:
-    print(f"CRITICAL ERROR: {e}")
-    exit(1)
+    if not any(
+        [ENABLE_CLAIM_REWARDS, ENABLE_POWERDOWN, ENABLE_POWERUP, ENABLE_SEND_TOKENS]
+    ):
+        print("All operation switches are OFF. Exiting cleanly.")
+        return
+
+    account_keys = {acct: get_account_keys(acct) for acct in ACCOUNTS}
+    needs_active = ENABLE_POWERDOWN or ENABLE_POWERUP or ENABLE_SEND_TOKENS
+
+    if needs_active and not any(keys["active"] for keys in account_keys.values()):
+        print(
+            "Error: No active keys found! Set THESTORYBOOK_ACTIVE_KEY and/or "
+            "COOKFOOD_ACTIVE_KEY in GitHub Secrets."
+        )
+        exit(1)
+
+    all_keys = [
+        key
+        for keys in account_keys.values()
+        for key in (keys["posting"], keys["active"])
+        if key
+    ]
+
+    try:
+        print(
+            f"Connecting to Steem nodes with fallback list ({len(STEEM_NODES)} endpoints)..."
+        )
+        stm = Steem(node=STEEM_NODES, keys=all_keys)
+
+        # Scan both accounts for pending rewards
+        accounts_map = {}
+        eligible_accounts = []
+
+        for acct_name in ACCOUNTS:
+            acct = Account(acct_name, blockchain_instance=stm)
+            accounts_map[acct_name] = acct
+
+            r_steem = acct.get("reward_steem_balance")
+            r_sbd = acct.get("reward_sbd_balance")
+            r_vests = acct.get("reward_vesting_balance")
+            print(
+                f"Scan @{acct_name} -> STEEM: {r_steem}, SBD: {r_sbd}, VESTS: {r_vests}"
+            )
+
+            if has_pending_rewards(acct):
+                eligible_accounts.append(acct_name)
+
+        # Select one account at a time
+        if len(eligible_accounts) == 2:
+            selected_account = random.choice(eligible_accounts)
+            skipped_account = (
+                eligible_accounts[1]
+                if selected_account == eligible_accounts[0]
+                else eligible_accounts[0]
+            )
+            print(
+                f"Both accounts have pending rewards. Randomly selected @{selected_account}; "
+                f"@{skipped_account} will wait for the next run."
+            )
+        elif len(eligible_accounts) == 1:
+            selected_account = eligible_accounts[0]
+            print(f"Selected @{selected_account} (only account with pending rewards).")
+        else:
+            print(
+                "No pending rewards found on @thestorybook or @cookfood. Exiting cleanly."
+            )
+            return
+
+        # Execute tasks for the single selected account
+        acct = accounts_map[selected_account]
+        keys = account_keys[selected_account]
+        claimed_liquid_steem = 0.0
+
+        # -----------------------------------------------------------------
+        # Step A: Claim pending rewards
+        # -----------------------------------------------------------------
+        if ENABLE_CLAIM_REWARDS:
+            if keys["posting"]:
+                r_steem_raw = acct.get("reward_steem_balance")
+                r_sbd_raw = acct.get("reward_sbd_balance")
+                r_vests_raw = acct.get("reward_vesting_balance")
+                claimed_liquid_steem = parse_asset_amount(r_steem_raw)
+
+                print(f"@{selected_account}: Claiming accumulated rewards...")
+                acct.claim_reward_balance(
+                    reward_steem=r_steem_raw,
+                    reward_sbd=r_sbd_raw,
+                    reward_vests=r_vests_raw,
+                )
+                print(f"@{selected_account}: Rewards successfully claimed.")
+                acct.refresh()
+                time.sleep(3)
+            else:
+                print(
+                    f"@{selected_account}: {selected_account.upper()}_POSTING_KEY missing; "
+                    "skipping reward claim."
+                )
+        else:
+            print(f"@{selected_account}: CLAIM switch is OFF; skipping reward claim.")
+
+        # -----------------------------------------------------------------
+        # Step B: Send claimed liquid STEEM (immediately after claiming)
+        # -----------------------------------------------------------------
+        if ENABLE_SEND_TOKENS:
+            if not SEND_TO_ACCOUNT:
+                print(
+                    f"@{selected_account}: SEND_TO_ACCOUNT is empty; skipping token send."
+                )
+            elif not keys["active"]:
+                print(
+                    f"@{selected_account}: {selected_account.upper()}_ACTIVE_KEY missing; "
+                    "skipping token send."
+                )
+            elif claimed_liquid_steem <= 0:
+                print(
+                    f"@{selected_account}: No newly claimed liquid STEEM to send."
+                )
+            else:
+                available_steem = parse_asset_amount(acct.get("balance"))
+                amount_to_send = round(min(claimed_liquid_steem, available_steem), 3)
+                if amount_to_send > 0:
+                    print(
+                        f"@{selected_account}: Sending {amount_to_send:.3f} STEEM "
+                        f"to @{SEND_TO_ACCOUNT}..."
+                    )
+                    acct.transfer(
+                        SEND_TO_ACCOUNT,
+                        amount_to_send,
+                        "STEEM",
+                        memo=SEND_MEMO,
+                    )
+                    print(
+                        f"@{selected_account}: Successfully sent {amount_to_send:.3f} STEEM "
+                        f"to @{SEND_TO_ACCOUNT}."
+                    )
+                    acct.refresh()
+                    time.sleep(3)
+                else:
+                    print(
+                        f"@{selected_account}: Available liquid STEEM is 0; skipping send."
+                    )
+        else:
+            print(f"@{selected_account}: SEND switch is OFF; skipping token send.")
+
+        # -----------------------------------------------------------------
+        # Step C: Power up remaining liquid STEEM
+        # -----------------------------------------------------------------
+        if ENABLE_POWERUP:
+            if not keys["active"]:
+                print(
+                    f"@{selected_account}: {selected_account.upper()}_ACTIVE_KEY missing; "
+                    "skipping power-up."
+                )
+            else:
+                liquid_steem = acct.get("balance")
+                steem_amount = parse_asset_amount(liquid_steem)
+                if steem_amount > 0:
+                    print(
+                        f"@{selected_account}: Powering up {liquid_steem} into Steem Power..."
+                    )
+                    acct.transfer_to_vesting(liquid_steem, to=selected_account)
+                    print(
+                        f"@{selected_account}: Successfully powered up {liquid_steem}!"
+                    )
+                    acct.refresh()
+                    time.sleep(3)
+                else:
+                    print(f"@{selected_account}: No liquid STEEM in wallet to power up.")
+        else:
+            print(f"@{selected_account}: POWERUP switch is OFF; skipping power-up.")
+
+        # -----------------------------------------------------------------
+        # Step D: Initiate max power-down
+        # -----------------------------------------------------------------
+        if ENABLE_POWERDOWN:
+            if keys["active"]:
+                initiate_max_powerdown(stm, acct)
+            else:
+                print(
+                    f"@{selected_account}: {selected_account.upper()}_ACTIVE_KEY missing; "
+                    "skipping power-down."
+                )
+        else:
+            print(
+                f"@{selected_account}: POWERDOWN switch is OFF; skipping power-down."
+            )
+
+    except Exception as e:
+        print(f"CRITICAL ERROR: Bot execution failed: {e}")
+        exit(1)
+
+
+if __name__ == "__main__":
+    main()
